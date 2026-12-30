@@ -7411,42 +7411,163 @@
       });
     }
 
-    async function uploadFileToCatbox(file) {
+    function readFileAsDataURL(file) {
       return new Promise((resolve, reject) => {
         const reader = new FileReader();
+        reader.onload = () => resolve(reader.result);
+        reader.onerror = () => reject(new Error('No se pudo leer el archivo seleccionado.'));
         reader.readAsDataURL(file);
-        reader.onload = async () => {
-          try {
-            const token = sessionStorage.getItem('kns_token') || '';
-            const response = await fetch('/api/upload-proxy', {
-              method: 'POST',
-              headers: {
-                'Content-Type': 'application/json',
-                'Authorization': `Bearer ${token}`
-              },
-              body: JSON.stringify({
-                fileData: reader.result,
-                filename: file.name
-              })
-            });
-
-            if (!response.ok) {
-              const errData = await response.json();
-              throw new Error(errData.message || 'Error al subir la imagen.');
-            }
-
-            const data = await response.json();
-            if (data.success && data.url) {
-              resolve(data.url);
-            } else {
-              throw new Error(data.message || 'Respuesta de servidor inválida.');
-            }
-          } catch (err) {
-            reject(err);
-          }
-        };
-        reader.onerror = error => reject(error);
       });
+    }
+
+    async function optimizeImageForEmail(file) {
+      const PASSTHROUGH_MAX_BYTES = 2 * 1024 * 1024;
+      const GIF_MAX_BYTES = 3 * 1024 * 1024;
+      const TARGET_MAX_DATAURL_LEN = 3.2 * 1024 * 1024;
+      const MAX_WIDTH = 1200;
+      const MAX_CANVAS_DIM = 12000;
+      const MAX_CANVAS_AREA = 14000000;
+
+      const mime = (file.type || '').toLowerCase();
+      const origName = file.name || 'imagen.jpg';
+      const replaceExt = (name, newExt) => {
+        if (/\.[^.]+$/.test(name)) return name.replace(/\.[^.]+$/, `.${newExt}`);
+        return `${name}.${newExt}`;
+      };
+
+      // Conservar GIF animados cuando no excedan el límite
+      if (mime === 'image/gif' && file.size <= GIF_MAX_BYTES) {
+        return { fileData: await readFileAsDataURL(file), filename: origName };
+      }
+
+      // JPG/PNG pequeños se envían sin recomprimir
+      if ((mime === 'image/jpeg' || mime === 'image/png') && file.size <= PASSTHROUGH_MAX_BYTES) {
+        return { fileData: await readFileAsDataURL(file), filename: origName };
+      }
+
+      const objectUrl = URL.createObjectURL(file);
+      try {
+        const img = await new Promise((resolve, reject) => {
+          const image = new Image();
+          image.onload = () => resolve(image);
+          image.onerror = () => reject(new Error('IMG_DECODE_FAILED'));
+          image.src = objectUrl;
+        });
+
+        let targetW = img.naturalWidth || img.width || 1;
+        let targetH = img.naturalHeight || img.height || 1;
+
+        if (targetW > MAX_WIDTH) {
+          const scale = MAX_WIDTH / targetW;
+          targetW *= scale;
+          targetH *= scale;
+        }
+        if (targetH > MAX_CANVAS_DIM) {
+          const scale = MAX_CANVAS_DIM / targetH;
+          targetW *= scale;
+          targetH *= scale;
+        }
+        if (targetW * targetH > MAX_CANVAS_AREA) {
+          const scale = Math.sqrt(MAX_CANVAS_AREA / (targetW * targetH));
+          targetW *= scale;
+          targetH *= scale;
+        }
+
+        targetW = Math.max(1, Math.round(targetW));
+        targetH = Math.max(1, Math.round(targetH));
+
+        const renderCanvas = (w, h, format, quality) => {
+          const canvas = document.createElement('canvas');
+          canvas.width = w;
+          canvas.height = h;
+          const ctx = canvas.getContext('2d');
+          if (!ctx) throw new Error('No se pudo inicializar el lienzo para optimizar la imagen.');
+          if (format === 'image/jpeg') {
+            ctx.fillStyle = '#ffffff';
+            ctx.fillRect(0, 0, w, h);
+          }
+          ctx.drawImage(img, 0, 0, w, h);
+          return canvas.toDataURL(format, quality);
+        };
+
+        const prefersPng = (mime === 'image/png' || mime === 'image/webp' || mime === 'image/svg+xml' || mime === 'image/avif');
+        if (prefersPng && targetW <= 1200 && targetH <= 1200) {
+          const pngData = renderCanvas(targetW, targetH, 'image/png');
+          if (pngData.length <= TARGET_MAX_DATAURL_LEN) {
+            return { fileData: pngData, filename: replaceExt(origName, 'png') };
+          }
+        }
+
+        const qualities = [0.88, 0.80, 0.72, 0.64, 0.55];
+        let bestData = '';
+        for (const q of qualities) {
+          bestData = renderCanvas(targetW, targetH, 'image/jpeg', q);
+          if (bestData.length <= TARGET_MAX_DATAURL_LEN) {
+            return { fileData: bestData, filename: replaceExt(origName, 'jpg') };
+          }
+        }
+
+        // Si aún supera el límite (flyers muy largos o detallados), reducir gradualmente
+        let scaledW = targetW;
+        let scaledH = targetH;
+        for (let attempt = 0; attempt < 3; attempt++) {
+          const nextW = Math.round(scaledW * 0.85);
+          if (nextW < 600) break;
+          scaledW = nextW;
+          scaledH = Math.max(1, Math.round(scaledH * 0.85));
+          for (const q of [0.78, 0.68]) {
+            bestData = renderCanvas(scaledW, scaledH, 'image/jpeg', q);
+            if (bestData.length <= TARGET_MAX_DATAURL_LEN) {
+              return { fileData: bestData, filename: replaceExt(origName, 'jpg') };
+            }
+          }
+        }
+
+        return { fileData: bestData, filename: replaceExt(origName, 'jpg') };
+      } catch (err) {
+        if (err && err.message === 'IMG_DECODE_FAILED') {
+          if (file.size <= 3 * 1024 * 1024) {
+            return { fileData: await readFileAsDataURL(file), filename: origName };
+          }
+          throw new Error('No se pudo procesar este formato de imagen en el navegador. Intenta guardarla como JPG o PNG.');
+        }
+        throw err;
+      } finally {
+        URL.revokeObjectURL(objectUrl);
+      }
+    }
+
+    async function uploadFileToCatbox(file) {
+      const { fileData, filename } = await optimizeImageForEmail(file);
+      const token = sessionStorage.getItem('kns_token') || '';
+      const response = await fetch('/api/upload-proxy', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${token}`
+        },
+        body: JSON.stringify({ fileData, filename })
+      });
+
+      if (!response.ok) {
+        const rawText = await response.text();
+        let parsed = null;
+        try {
+          parsed = JSON.parse(rawText);
+        } catch (_) {
+          // respuesta no JSON (ej. 413 en Vercel)
+        }
+        if (response.status === 413) {
+          throw new Error('La imagen excede el tamaño máximo permitido por el servidor.');
+        }
+        throw new Error((parsed && parsed.message) || `Error del servidor (${response.status}) al subir la imagen.`);
+      }
+
+      const data = await response.json();
+      if (data.success && data.url) {
+        return data.url;
+      }
+      throw new Error(data.message || 'Respuesta de servidor inválida.');
     }
 
     async function uploadImageBlock(blockId, input) {
@@ -7454,7 +7575,10 @@
       if (!file) return;
 
       const statusSpan = document.getElementById(`upload-status-${blockId}`);
-      if (statusSpan) statusSpan.textContent = '⏳ Subiendo...';
+      if (statusSpan) {
+        statusSpan.className = 'text-[9px] font-bold text-slate-400';
+        statusSpan.textContent = '⏳ Subiendo...';
+      }
 
       try {
         const imageUrl = await uploadFileToCatbox(file);
@@ -7472,7 +7596,9 @@
           statusSpan.className = 'text-[9px] font-bold text-rose-500';
           statusSpan.textContent = '❌ Error';
         }
-        showToast('No se pudo subir la imagen.', 'error');
+        showToast(err.message || 'No se pudo subir la imagen.', 'error');
+      } finally {
+        input.value = '';
       }
     }
 
@@ -7481,7 +7607,10 @@
       if (!file) return;
 
       const statusSpan = document.getElementById(`logo-upload-status-${blockId}`);
-      if (statusSpan) statusSpan.textContent = '⏳ Subiendo...';
+      if (statusSpan) {
+        statusSpan.className = 'text-[9px] font-bold text-slate-400';
+        statusSpan.textContent = '⏳ Subiendo...';
+      }
 
       try {
         const logoUrl = await uploadFileToCatbox(file);
@@ -7499,7 +7628,9 @@
           statusSpan.className = 'text-[9px] font-bold text-rose-500';
           statusSpan.textContent = '❌ Error';
         }
-        showToast('No se pudo subir el logo.', 'error');
+        showToast(err.message || 'No se pudo subir el logo.', 'error');
+      } finally {
+        input.value = '';
       }
     }
 
@@ -7508,7 +7639,10 @@
       if (!file) return;
 
       const statusSpan = document.getElementById('footer-logo-upload-status');
-      if (statusSpan) statusSpan.textContent = '⏳ Subiendo...';
+      if (statusSpan) {
+        statusSpan.className = 'text-[9px] font-bold text-slate-400';
+        statusSpan.textContent = '⏳ Subiendo...';
+      }
 
       try {
         const logoUrl = await uploadFileToCatbox(file);
@@ -7526,7 +7660,9 @@
           statusSpan.className = 'text-[9px] font-bold text-rose-500';
           statusSpan.textContent = '❌ Error';
         }
-        showToast('No se pudo subir el logo del footer.', 'error');
+        showToast(err.message || 'No se pudo subir el logo del footer.', 'error');
+      } finally {
+        input.value = '';
       }
     }
 
@@ -10865,7 +11001,10 @@
       if (!file) return;
 
       const statusSpan = document.getElementById(`temp-upload-status-${blockId}`);
-      if (statusSpan) statusSpan.textContent = '⏳ Subiendo...';
+      if (statusSpan) {
+        statusSpan.className = 'text-[9px] font-bold text-slate-400';
+        statusSpan.textContent = '⏳ Subiendo...';
+      }
 
       try {
         const imageUrl = await uploadFileToCatbox(file);
@@ -10883,7 +11022,9 @@
           statusSpan.className = 'text-[9px] font-bold text-rose-500';
           statusSpan.textContent = '❌ Error';
         }
-        showToast('No se pudo subir la imagen.', 'error');
+        showToast(err.message || 'No se pudo subir la imagen.', 'error');
+      } finally {
+        input.value = '';
       }
     };
 
@@ -10892,7 +11033,10 @@
       if (!file) return;
 
       const statusSpan = document.getElementById(`temp-logo-upload-status-${blockId}`);
-      if (statusSpan) statusSpan.textContent = '⏳ Subiendo...';
+      if (statusSpan) {
+        statusSpan.className = 'text-[9px] font-bold text-slate-400';
+        statusSpan.textContent = '⏳ Subiendo...';
+      }
 
       try {
         const logoUrl = await uploadFileToCatbox(file);
@@ -10910,7 +11054,9 @@
           statusSpan.className = 'text-[9px] font-bold text-rose-500';
           statusSpan.textContent = '❌ Error';
         }
-        showToast('No se pudo subir el logo.', 'error');
+        showToast(err.message || 'No se pudo subir el logo.', 'error');
+      } finally {
+        input.value = '';
       }
     };
 
@@ -10941,7 +11087,9 @@
           statusSpan.className = 'text-[9px] font-bold text-rose-500';
           statusSpan.textContent = '❌ Error';
         }
-        showToast('No se pudo subir el logo.', 'error');
+        showToast(err.message || 'No se pudo subir el logo.', 'error');
+      } finally {
+        input.value = '';
       }
     };
     
@@ -10971,7 +11119,9 @@
           statusSpan.className = 'text-[9px] font-bold text-rose-500';
           statusSpan.textContent = '❌ Error';
         }
-        showToast('No se pudo subir el logo.', 'error');
+        showToast(err.message || 'No se pudo subir el logo.', 'error');
+      } finally {
+        input.value = '';
       }
     };
 

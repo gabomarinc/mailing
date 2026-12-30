@@ -1,6 +1,7 @@
 const express = require('express');
 const cors = require('cors');
 const path = require('path');
+const fs = require('fs');
 const crypto = require('crypto');
 const jwt = require('jsonwebtoken');
 const { SESClient, SendEmailCommand, VerifyEmailIdentityCommand, VerifyDomainIdentityCommand, VerifyDomainDkimCommand, GetIdentityVerificationAttributesCommand, GetIdentityDkimAttributesCommand, GetSendQuotaCommand, GetSendStatisticsCommand } = require('@aws-sdk/client-ses');
@@ -588,6 +589,18 @@ async function initDB() {
       console.error('Error al verificar/crear tabla de formularios (forms):', err);
     }
 
+    await sql`
+      CREATE TABLE IF NOT EXISTS uploaded_images (
+          id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+          kinde_id VARCHAR(255),
+          filename VARCHAR(255) NOT NULL,
+          mime_type VARCHAR(100) NOT NULL,
+          data TEXT NOT NULL,
+          size_bytes INTEGER NOT NULL,
+          created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+      );
+    `;
+
     console.log('Tablas inicializadas/verificadas en Neon');
   } catch (err) {
     console.error("Error al inicializar la base de datos:", err);
@@ -707,6 +720,7 @@ app.get('/api/setup-db', async (req, res) => {
 
 // Configuración de caché para evitar que Vercel Edge Cache responda con 401 cacheados
 app.use('/api', (req, res, next) => {
+  if (req.path.startsWith('/images/')) return next();
   res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
   res.setHeader('Pragma', 'no-cache');
   res.setHeader('Expires', '0');
@@ -2532,84 +2546,138 @@ app.post('/api/ips', protectRoute, async (req, res) => {
   }
 });
 
-// Proxy para subida de imágenes a Imgur (Primario) y Catbox (Secundario)
+// Servir imágenes alojadas en Neon DB públicamente (con caché inmutable para emails)
+app.get('/api/images/:idParam', async (req, res) => {
+  try {
+    const id = String(req.params.idParam || '').split('.')[0];
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id)) {
+      return res.status(400).send('ID de imagen inválido');
+    }
+
+    const rows = await sql`SELECT mime_type, data FROM uploaded_images WHERE id = ${id} LIMIT 1`;
+    if (!rows || rows.length === 0) {
+      return res.status(404).send('Imagen no encontrada');
+    }
+
+    const buffer = Buffer.from(rows[0].data, 'base64');
+    res.setHeader('Content-Type', rows[0].mime_type || 'image/jpeg');
+    res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+    res.setHeader('Content-Length', buffer.length);
+    return res.status(200).send(buffer);
+  } catch (err) {
+    console.error('Error sirviendo imagen /api/images:', err);
+    return res.status(500).send('Error interno al obtener la imagen');
+  }
+});
+
+// Proxy para subida de imágenes: Neon DB (Primario), Catbox, Imgur y disco local (Fallbacks)
 app.post('/api/upload-proxy', protectRoute, async (req, res) => {
   try {
-    const { fileData, filename } = req.body;
-    if (!fileData) {
+    const { fileData, filename } = req.body || {};
+    if (!fileData || typeof fileData !== 'string') {
       return res.status(400).json({ success: false, message: 'No se envió información del archivo.' });
     }
 
-    const matches = fileData.match(/^data:([A-Za-z-+\/]+);base64,(.+)$/);
+    const matches = fileData.match(/^data:([^;,]*)(?:;[^,]*)?;base64,(.+)$/);
     if (!matches || matches.length !== 3) {
       return res.status(400).json({ success: false, message: 'Formato base64 no válido.' });
     }
 
-    const base64String = matches[2];
-    const mimeType = matches[1];
+    const rawMime = (matches[1] || '').trim().toLowerCase();
+    const base64String = matches[2].replace(/\s+/g, '');
+
+    const rawFilename = (filename && typeof filename === 'string') ? filename : 'upload.jpg';
+    const extMatch = rawFilename.toLowerCase().match(/\.([a-z0-9]+)$/);
+    const filenameExt = extMatch ? extMatch[1] : '';
+
+    const extToMime = {
+      jpg: 'image/jpeg',
+      jpeg: 'image/jpeg',
+      png: 'image/png',
+      gif: 'image/gif',
+      webp: 'image/webp',
+      svg: 'image/svg+xml',
+      bmp: 'image/bmp',
+      avif: 'image/avif'
+    };
+
+    let mimeType = rawMime;
+    if (!mimeType || mimeType === 'application/octet-stream') {
+      mimeType = extToMime[filenameExt] || 'image/jpeg';
+    }
+
+    const mimeToExt = {
+      'image/jpeg': 'jpg',
+      'image/jpg': 'jpg',
+      'image/png': 'png',
+      'image/gif': 'gif',
+      'image/webp': 'webp',
+      'image/svg+xml': 'svg',
+      'image/bmp': 'bmp',
+      'image/avif': 'avif'
+    };
+
+    const ext = mimeToExt[mimeType] || 'jpg';
+    const baseSafe = rawFilename.replace(/[^a-zA-Z0-9._-]/g, '_');
+    const safeFilename = baseSafe.includes('.') ? baseSafe : `${baseSafe}.${ext}`;
+
+    const buffer = Buffer.from(base64String, 'base64');
+    if (!buffer || buffer.length === 0) {
+      return res.status(400).json({ success: false, message: 'El archivo de imagen está vacío o corrupto.' });
+    }
 
     let imageUrl = '';
-    
-    // INTENTO 1: Guardar localmente en el servidor
+
+    // INTENTO 1: Guardar en Neon DB (persistente en Vercel y serverless)
+    const insertImageRecord = async () => {
+      return sql`
+        INSERT INTO uploaded_images (kinde_id, filename, mime_type, data, size_bytes)
+        VALUES (${req.user?.id || null}, ${safeFilename}, ${mimeType}, ${base64String}, ${buffer.length})
+        RETURNING id
+      `;
+    };
+
     try {
-      const uploadDir = path.join(__dirname, 'public', 'uploads');
-      if (!fs.existsSync(uploadDir)) {
-        fs.mkdirSync(uploadDir, { recursive: true });
-      }
-      
-      const uniqueName = `${Date.now()}-${(filename || 'upload.jpg').replace(/[^a-zA-Z0-9.-]/g, '_')}`;
-      const filePath = path.join(uploadDir, uniqueName);
-      const buffer = Buffer.from(base64String, 'base64');
-      fs.writeFileSync(filePath, buffer);
-      
-      const host = req.headers.host || 'localhost:3000';
-      const protocol = req.headers['x-forwarded-proto'] === 'https' || req.secure ? 'https' : 'http';
-      imageUrl = `${protocol}://${host}/uploads/${uniqueName}`;
-      console.log('Imagen subida localmente:', imageUrl);
-    } catch (localErr) {
-      console.error('Fallo al guardar imagen localmente, intentando Imgur:', localErr);
-    }
-
-    // INTENTO 2: Imgur API (como fallback)
-    if (!imageUrl) {
+      let inserted;
       try {
-        const formData = new URLSearchParams();
-        formData.append('image', base64String);
-        formData.append('type', 'base64');
-        if (filename) formData.append('name', filename);
-
-        const imgurRes = await fetch('https://api.imgur.com/3/image', {
-          method: 'POST',
-          body: formData,
-          headers: {
-            'Authorization': 'Client-ID 546c25a59c58ad7',
-            'Content-Type': 'application/x-www-form-urlencoded'
-          }
-        });
-
-        if (imgurRes.ok) {
-          const imgurData = await imgurRes.json();
-          if (imgurData.success && imgurData.data && imgurData.data.link) {
-            imageUrl = imgurData.data.link;
-          }
+        inserted = await insertImageRecord();
+      } catch (dbErr) {
+        if (dbErr && (dbErr.code === '42P01' || (dbErr.message && dbErr.message.includes('uploaded_images')))) {
+          await sql`
+            CREATE TABLE IF NOT EXISTS uploaded_images (
+                id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                kinde_id VARCHAR(255),
+                filename VARCHAR(255) NOT NULL,
+                mime_type VARCHAR(100) NOT NULL,
+                data TEXT NOT NULL,
+                size_bytes INTEGER NOT NULL,
+                created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+            );
+          `;
+          inserted = await insertImageRecord();
         } else {
-          console.error('Imgur upload error status:', imgurRes.status, await imgurRes.text());
+          throw dbErr;
         }
-      } catch (imgurErr) {
-        console.error('Fallo de subida en Imgur, intentando Catbox:', imgurErr);
       }
+
+      if (inserted && inserted[0] && inserted[0].id) {
+        const baseUrl = getPublicBaseUrl(req.headers.host);
+        imageUrl = `${baseUrl}/api/images/${inserted[0].id}.${ext}`;
+        console.log('Imagen subida en Neon DB:', imageUrl);
+      }
+    } catch (neonErr) {
+      console.error('Fallo al guardar imagen en Neon DB, intentando Catbox:', neonErr);
     }
 
-    // INTENTO 3: Catbox.moe (como fallback secundario usando multipart/form-data nativo con buffers)
+    // INTENTO 2: Catbox.moe (fallback usando multipart/form-data nativo con buffers)
     if (!imageUrl) {
       try {
-        const buffer = Buffer.from(base64String, 'base64');
         const boundary = '----WebKitFormBoundary' + Math.random().toString(36).substring(2);
         const payloadHeader = Buffer.concat([
           Buffer.from(`--${boundary}\r\n`),
           Buffer.from('Content-Disposition: form-data; name="reqtype"\r\n\r\nfileupload\r\n'),
           Buffer.from(`--${boundary}\r\n`),
-          Buffer.from(`Content-Disposition: form-data; name="fileToUpload"; filename="${filename || 'upload.jpg'}"\r\n`),
+          Buffer.from(`Content-Disposition: form-data; name="fileToUpload"; filename="${safeFilename}"\r\n`),
           Buffer.from(`Content-Type: ${mimeType}\r\n\r\n`)
         ]);
         const payloadFooter = Buffer.from(`\r\n--${boundary}--\r\n`);
@@ -2621,12 +2689,17 @@ app.post('/api/upload-proxy', protectRoute, async (req, res) => {
             'Content-Type': `multipart/form-data; boundary=${boundary}`,
             'Content-Length': bodyBuffer.length.toString()
           },
-          body: bodyBuffer
+          body: bodyBuffer,
+          signal: AbortSignal.timeout(8000)
         });
 
         if (catboxRes.ok) {
-          const text = await catboxRes.text();
-          imageUrl = text.trim();
+          const text = (await catboxRes.text()).trim();
+          if (/^https?:\/\//i.test(text)) {
+            imageUrl = text;
+          } else {
+            console.error('Respuesta inválida de Catbox:', text);
+          }
         } else {
           const errText = await catboxRes.text();
           console.error('Fallo en Catbox status:', catboxRes.status, errText);
@@ -2636,14 +2709,69 @@ app.post('/api/upload-proxy', protectRoute, async (req, res) => {
       }
     }
 
+    // INTENTO 3: Imgur API (fallback secundario)
     if (!imageUrl) {
-      throw new Error('Todos los servidores de alojamiento de imágenes (Local, Imgur y Catbox) fallaron.');
+      try {
+        const formData = new URLSearchParams();
+        formData.append('image', base64String);
+        formData.append('type', 'base64');
+        formData.append('name', safeFilename);
+
+        const imgurRes = await fetch('https://api.imgur.com/3/image', {
+          method: 'POST',
+          body: formData,
+          headers: {
+            'Authorization': 'Client-ID 546c25a59c58ad7',
+            'Content-Type': 'application/x-www-form-urlencoded'
+          },
+          signal: AbortSignal.timeout(8000)
+        });
+
+        if (imgurRes.ok) {
+          const imgurData = await imgurRes.json();
+          if (imgurData.success && imgurData.data && imgurData.data.link) {
+            imageUrl = imgurData.data.link;
+          }
+        } else {
+          console.error('Imgur upload error status:', imgurRes.status, await imgurRes.text());
+        }
+      } catch (imgurErr) {
+        console.error('Fallo de subida en Imgur:', imgurErr);
+      }
     }
 
-    res.json({ success: true, url: imageUrl });
+    // INTENTO 4: Guardar localmente en disco (solo fuera de Vercel)
+    if (!imageUrl && !process.env.VERCEL) {
+      try {
+        const uploadDir = path.join(__dirname, 'public', 'uploads');
+        if (!fs.existsSync(uploadDir)) {
+          fs.mkdirSync(uploadDir, { recursive: true });
+        }
+
+        const uniqueName = `${Date.now()}-${safeFilename}`;
+        const filePath = path.join(uploadDir, uniqueName);
+        fs.writeFileSync(filePath, buffer);
+
+        const host = req.headers.host || 'localhost:3000';
+        const protocol = req.headers['x-forwarded-proto'] === 'https' || req.secure ? 'https' : 'http';
+        imageUrl = `${protocol}://${host}/uploads/${uniqueName}`;
+        console.log('Imagen subida localmente:', imageUrl);
+      } catch (localErr) {
+        console.error('Fallo al guardar imagen localmente:', localErr);
+      }
+    }
+
+    if (!imageUrl) {
+      throw new Error('No se pudo almacenar la imagen en ninguno de los servicios disponibles (Base de datos, Catbox, Imgur o disco local).');
+    }
+
+    return res.json({ success: true, url: imageUrl });
   } catch (err) {
     console.error('Error en /api/upload-proxy:', err);
-    res.status(500).json({ success: false, message: err.message, stack: err.stack });
+    return res.status(500).json({
+      success: false,
+      message: err.message || 'Error interno al subir la imagen.'
+    });
   }
 });
 
